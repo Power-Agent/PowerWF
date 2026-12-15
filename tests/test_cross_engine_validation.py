@@ -346,3 +346,22 @@ def test_comparator_cannot_mutate_preserved_engine_outputs(study):
     assert report.runs[0].result["trajectory"] == [0.0, 1.0]
     assert "injected" not in report.runs[1].result
     assert raw_results[0]["trajectory"] == [0.0, 1.0]
+
+
+def test_comparison_is_a_snapshot_of_the_comparator_result(study):
+    async def adapter(payload):
+        return {"trajectory": [0.0, 1.0]}
+
+    metrics = {"voltage": {"max_error": 0.01}}
+    report = asyncio.run(
+        run_cross_engine_transient_study(
+            study,
+            EngineEndpoint("engine-a", adapter),
+            EngineEndpoint("engine-b", adapter),
+            lambda first, second: metrics,
+        )
+    )
+
+    # A comparator may reuse its metrics buffer for the next study.
+    metrics["voltage"]["max_error"] = 0.5
+    assert report.to_dict()["comparison"]["voltage"]["max_error"] == 0.01
