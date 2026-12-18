@@ -202,6 +202,7 @@ async def run_cross_engine_transient_study(
             comparison = await comparison
         if not isinstance(comparison, Mapping):
             raise TypeError("comparator result must be a mapping")
+        snapshot = copy.deepcopy(dict(comparison))
     except Exception as exc:  # noqa: BLE001 - report all comparator failures
         return TransientComparisonReport(
             study=payload,
@@ -214,5 +215,5 @@ async def run_cross_engine_transient_study(
         study=payload,
         status=ComparisonStatus.COMPARED,
         runs=runs,
-        comparison=dict(comparison),
+        comparison=snapshot,
     )
