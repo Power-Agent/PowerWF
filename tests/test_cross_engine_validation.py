@@ -365,3 +365,25 @@ def test_comparison_is_a_snapshot_of_the_comparator_result(study):
     # A comparator may reuse its metrics buffer for the next study.
     metrics["voltage"]["max_error"] = 0.5
     assert report.to_dict()["comparison"]["voltage"]["max_error"] == 0.01
+
+
+def test_uncopyable_metric_is_a_comparison_failure(study):
+    class LiveMetric:
+        def __deepcopy__(self, memo):
+            raise TypeError("metric holds a live handle")
+
+    async def adapter(payload):
+        return {"trajectory": [1.0]}
+
+    report = asyncio.run(
+        run_cross_engine_transient_study(
+            study,
+            EngineEndpoint("engine-a", adapter),
+            EngineEndpoint("engine-b", adapter),
+            lambda first, second: {"metric": LiveMetric()},
+        )
+    )
+
+    assert report.status is ComparisonStatus.COMPARISON_FAILURE
+    assert "metric holds a live handle" in report.error
+    assert all(run.status == "success" for run in report.runs)
