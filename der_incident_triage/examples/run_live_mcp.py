@@ -202,8 +202,11 @@ def main() -> None:
         direct = _direct_event_set(sub)
         print(f"direct odse detector events: {len(direct)}")
 
+        import time
+        t0 = time.time()
         mcp_events, mcp_version, mcp_body = _mcp_event_set(mcp_csv)
-        print(f"live MCP DetectAnomalies events: {len(mcp_events)} (odse_version={mcp_version})")
+        print(f"live MCP DetectAnomalies events: {len(mcp_events)} (odse_version={mcp_version}) "
+              f"[wall={time.time()-t0:.1f}s]")
 
         missing = mcp_events - direct   # MCP emitted but direct didn't
         extra = direct - mcp_events       # direct emitted but MCP missed

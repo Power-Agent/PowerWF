@@ -5,16 +5,8 @@ live ``@asobacloud/odse-mcp`` server over the Model Context Protocol stdio trans
 It requires **no third-party MCP SDK**: it speaks raw JSON-RPC 2.0 over the child
 process's stdin/stdout, which is exactly what the MCP stdio transport uses.
 
-The server is started with ``node dist/index.js`` from a local ``@asobacloud/odse-mcp``
-checkout (the repository this use case is built against). To run against the published
-``@asobacloud/odse-mcp`` package instead, set the environment variable
-``ODSE_MCP_ENTRY`` to the path of the package entrypoint.
-
-The client performs the minimal MCP handshake (initialize -> initialized) and then
-``tools/call``s the requested tool, returning an MCP result dict with:
-  - ``"content"``: list of content blocks (each with ``"type"`` / ``"text"``), and
-  - ``"isError"``: boolean failure flag,
-which is the exact shape ``workflow.run_der_incident_triage`` consumes.
+Design: a single persistent stdout reader thread feeds a queue; each JSON-RPC request
+writes to stdin and blocks on the queue for the matching response id (with timeout).
 
 Usage::
 
@@ -33,17 +25,10 @@ import os
 import queue
 import subprocess
 import threading
+import time
 from typing import Any, Mapping, Sequence
 
 _PROTOCOL_VERSION = "2024-11-05"
-
-
-def _read_stdout_line(proc: subprocess.Popen) -> str:
-    """Blocking reader: read one newline-terminated line from the child stdout."""
-    raw = proc.stdout.readline()
-    if not raw:
-        return ""
-    return raw.decode("utf-8", errors="replace").rstrip("\r\n")
 
 
 class McpStdioToolClient:
@@ -66,7 +51,7 @@ class McpStdioToolClient:
         command: Sequence[str] | None = None,
         env: Mapping[str, str] | None = None,
         cwd: str | None = None,
-        timeout: float = 60.0,
+        timeout: float = 200.0,
     ) -> None:
         if command is None:
             entry = os.environ.get("ODSE_MCP_ENTRY", "dist/index.js")
@@ -79,8 +64,11 @@ class McpStdioToolClient:
         self._timeout = timeout
         self._proc: subprocess.Popen | None = None
         self._stderr_lines: list[str] = []
+        self._msg_queue: queue.Queue = queue.Queue()
+        self._reader: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
         self._id_counter = 0
+        self._lock = threading.Lock()
 
     # --- lifecycle -----------------------------------------------------------
 
@@ -94,12 +82,10 @@ class McpStdioToolClient:
             stderr=subprocess.PIPE,
             cwd=self._cwd,
             env=self._env,
-            text=False,
-            bufsize=1,
         )
-        self._stderr_thread = threading.Thread(
-            target=self._drain_stderr, daemon=True, name="odse-mcp-stderr"
-        )
+        self._reader = threading.Thread(target=self._reader_loop, daemon=True)
+        self._reader.start()
+        self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
         self._stderr_thread.start()
         self._handshake()
 
@@ -108,8 +94,16 @@ class McpStdioToolClient:
         for raw in iter(self._proc.stderr.readline, b""):
             self._stderr_lines.append(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
 
+    def _reader_loop(self) -> None:
+        assert self._proc is not None and self._proc.stdout is not None
+        while True:
+            raw = self._proc.stdout.readline()
+            if not raw:
+                self._msg_queue.put(b"__EOF__")
+                break
+            self._msg_queue.put(raw)
+
     def _handshake(self) -> None:
-        # initialize
         init = self._rpc("initialize", {
             "protocolVersion": _PROTOCOL_VERSION,
             "capabilities": {},
@@ -117,7 +111,6 @@ class McpStdioToolClient:
         })
         if init.get("error"):
             raise RuntimeError(f"MCP initialize error: {init['error']}")
-        # initialized notification (no response expected)
         self._notify("notifications/initialized")
 
     def close(self) -> None:
@@ -136,56 +129,48 @@ class McpStdioToolClient:
     # --- stdio JSON-RPC plumbing --------------------------------------------
 
     def _next_id(self) -> int:
-        self._id_counter += 1
-        return self._id_counter
+        with self._lock:
+            self._id_counter += 1
+            return self._id_counter
 
     def _write(self, message: Mapping[str, Any]) -> None:
         assert self._proc is not None and self._proc.stdin is not None
-        payload = json.dumps(message, separators=(",", ":")).encode("utf-8") + b"\n"
+        payload = (json.dumps(message, separators=(",", ":")) + "\n").encode("utf-8")
         self._proc.stdin.write(payload)
         self._proc.stdin.flush()
 
-    def _read_response(self, want_id: int) -> Mapping[str, Any]:
-        assert self._proc is not None and self._proc.stdout is not None
-        deadline = self._timeout
-        import time
-        start = time.monotonic()
-        buf: queue.Queue[str] = queue.Queue()
-        reader = threading.Thread(target=self._reader_loop, args=(buf,), daemon=True)
-        reader.start()
+    def _wait_for(self, want_id: int) -> Mapping[str, Any]:
+        deadline = time.monotonic() + self._timeout
         while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"MCP response timeout after {self._timeout}s (last stderr: "
+                    f"{self._stderr_lines[-5:] if self._stderr_lines else '<none>'})"
+                )
             try:
-                line = buf.get(timeout=max(0.1, deadline - (time.monotonic() - start)))
+                raw = self._msg_queue.get(timeout=remaining)
             except queue.Empty:
-                if time.monotonic() - start > deadline:
-                    raise TimeoutError(
-                        f"MCP response timeout after {deadline}s (last stderr: "
-                        f"{self._stderr_lines[-5:] if self._stderr_lines else '<none>'})"
-                    )
-                continue
-            if not line:
+                raise TimeoutError(
+                    f"MCP response timeout after {self._timeout}s (last stderr: "
+                    f"{self._stderr_lines[-5:] if self._stderr_lines else '<none>'})"
+                )
+            if raw == b"__EOF__":
                 raise RuntimeError("MCP server closed stdout unexpectedly")
-            try:
-                message = json.loads(line)
-            except json.JSONDecodeError:
-                # Non-JSON banner/log line on stdout; keep reading.
+            text = raw.decode("utf-8", errors="replace").strip()
+            if not text:
                 continue
+            try:
+                message = json.loads(text)
+            except json.JSONDecodeError:
+                continue  # non-JSON banner/log line; keep reading
             if isinstance(message, Mapping) and message.get("id") == want_id:
                 return message
-        # unreachable
-
-    def _reader_loop(self, buf: queue.Queue[str]) -> None:
-        assert self._proc is not None and self._proc.stdout is not None
-        while True:
-            line = _read_stdout_line(self._proc)
-            buf.put(line)
-            if line == "":
-                break
 
     def _rpc(self, method: str, params: Mapping[str, Any]) -> Mapping[str, Any]:
         rid = self._next_id()
         self._write({"jsonrpc": "2.0", "id": rid, "method": method, "params": dict(params)})
-        return self._read_response(rid)
+        return self._wait_for(rid)
 
     def _notify(self, method: str) -> None:
         self._write({"jsonrpc": "2.0", "method": method})
@@ -231,7 +216,6 @@ def default_server_command() -> list[str]:
     entry = os.environ.get("ODSE_MCP_ENTRY")
     if entry:
         return ["node", entry]
-    # Sibling checkout heuristic: this use case is developed against ~/Workbench/odse-mcp.
     candidates = [
         os.path.expanduser("~/Workbench/odse-mcp/dist/index.js"),
     ]
