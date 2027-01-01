@@ -85,6 +85,64 @@ Run the bundled demonstration (uses the deterministic `FilesystemToolClient`):
 python examples/run_triage.py
 ```
 
+## Live MCP stdio client (`mcp_tool_client.py`)
+
+This package now ships a **real, dependency-free** MCP stdio client at
+[`mcp_tool_client.py`](mcp_tool_client.py). `McpStdioToolClient` implements the
+`ToolClient` protocol by speaking raw JSON-RPC 2.0 over the `@asobacloud/odse-mcp`
+server's stdin/stdout — no third-party MCP SDK required. It performs the MCP
+handshake (`initialize` → `initialized`) and then `tools/call`s the requested tool,
+returning the exact `{"content": [...], "isError": bool}` shape consumed by
+`run_der_incident_triage`.
+
+```python
+from der_incident_triage import TriageRequest, run_der_incident_triage, summarize
+from der_incident_triage.mcp_tool_client import McpStdioToolClient
+
+with McpStdioToolClient(
+    command=["node", "/abs/path/to/odse-mcp/dist/index.js"],
+    env={"ODSE_WORKSPACE": "/abs/workspace", "PATH": os.environ["PATH"]},
+) as client:
+    report = run_der_incident_triage(
+        TriageRequest(telemetry_path="/abs/path/noon_dropout.csv", rated_capacity_kw=5.5),
+        client,
+    )
+    print(summarize(report))
+```
+
+Set the `ODSE_MCP_ENTRY` environment variable to override the server entrypoint
+(defaults to `~/Workbench/odse-mcp/dist/index.js` if present, else `npx -y
+@asobacloud/odse-mcp`).
+
+## End-to-end real-data proof (`examples/run_live_mcp.py`)
+
+[`examples/run_live_mcp.py`](examples/run_live_mcp.py) proves the full round-trip on the
+**real** local Sibaya telemetry dataset. It:
+
+1. streams a single-asset, single-day window from `SIBAYA_DATA_PATH` into a temporary
+   ODS-E CSV (normalized `kW` / `poa_irradiance` / `ambient_temperature_c` columns);
+2. drives the **live** `@asobacloud/odse-mcp` `DetectAnomalies` tool over MCP stdio via
+   `McpStdioToolClient`;
+3. compares the MCP event set to the **direct** `odse.detectors.PhysicalHeuristicDetector`
+   run on the exact same rows, and requires **exact equality** (zero missed, zero phantom).
+
+It fails fast (exit 1) when `odse`, the MCP server entry, or `SIBAYA_DATA_PATH` are
+missing — there is no silent fallback to a fake client.
+
+Prerequisites:
+- `pip install odse` (the authoritative `odse.detectors.PhysicalHeuristicDetector`),
+- `npx`/`node` on `PATH` **or** a local `@asobacloud/odse-mcp` checkout pointed to via
+  `ODSE_MCP_ENTRY`,
+- `SIBAYA_DATA_PATH` pointing at the real `sibaya_telemetry.csv`.
+
+```bash
+SIBAYA_DATA_PATH=/abs/path/sibaya_telemetry.csv \
+ODSE_MCP_ENTRY=/abs/path/odse-mcp/dist/index.js \
+python3 der_incident_triage/examples/run_live_mcp.py \
+    --asset INV-1000000054495190 --date 2025-03-21 --start 6 --end 17
+# -> "MCP stdio output == direct odse detector output: PARITY OK" and "RESULT: PASS"
+```
+
 ## Tests
 
 Run from the repository root (no `odse` dependency required):
