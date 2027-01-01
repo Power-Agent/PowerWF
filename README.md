@@ -44,6 +44,8 @@ Check out these demos showcasing PowerWorkflow in action:
 
 - [**B2G-Agent: Building--Grid Co-Design**](B2G-Agent/README.md): An LLM-mediated workflow in which a Building Engineer and a Distribution Power Engineer negotiate grid-upgrade or demand-response decisions through natural language. The workflow translates between disciplines, delegates analysis, preserves an auditable decision record, and keeps engineers responsible for final approval. A runnable source snapshot is included in this repository. B2G-Agent is independently developed and maintained by [Xueyuan Cui](https://github.com/cuixueyuan); ongoing development remains in the canonical [cuixueyuan/B2G-Agent](https://github.com/cuixueyuan/B2G-Agent) repository.
 
+- [**DER Incident Triage with `odse-mcp`**](der_incident_triage/README.md): A caller-facing orchestration layer that drives the [`odse-mcp`](https://github.com/AsobaCloud/odse-mcp) MCP server to convert OEM (Huawei/Enphase) telemetry to ODS-E and run `odse.detectors.PhysicalHeuristicDetector` (binary dropout, thermal divergence, PR CUSUM) for operational DER incident triage. The package uses dependency-injected MCP clients (same pattern as `cross_engine_validation`), reports explicit terminal states, and preserves raw detector output for audit. A runnable example and deterministic tests are included.
+
 ### Useful Agentic Workflow Development Platforms
 
 - [**FlowiseAI**](https://flowiseai.com/): Open-source visual workflow builder
